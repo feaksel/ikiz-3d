@@ -276,7 +276,8 @@ float spring(vec3 p){ // helix: radius 2.55, wire 0.32, 8 coils over 10 mm
 }
 float hollowCap(vec3 p, vec2 hb){ // keycap with its underside cavity and MX stem socket
   float dd = keycap(p, hb, 0.0);
-  float cav = sdBox(p - vec3(0, 0, 2.4), vec3(hb - 1.5, 3.7));
+  // cavity tapers with the outer walls (1.5 mm wall), otherwise its corners cut through the cap near the top
+  float cav = max(sdBox2(p.xy, hb - 1.5 - 1.8 * clamp(p.z / 7.8, 0.0, 1.0)) * 0.97, abs(p.z - 2.4) - 3.7);
   float sock = max(sdCylZ(p - vec3(0, 0, 4.0), 2.75, 2.2, 0.2), -min(sdBox(p - vec3(0, 0, 4.0), vec3(2.1, 0.65, 3.0)), sdBox(p - vec3(0, 0, 4.0), vec3(0.65, 2.1, 3.0))));
   return min(max(dd, -cav), max(sock, 0.2 - p.z));
 }
@@ -817,8 +818,8 @@ vec3 ambientAndEnv(Mat m, vec3 n, vec3 rd, float ao, int lobe, out vec3 W){
   float specOcc = clamp(pow(nv + ao, exp2(-16.0 * m.rough - 1.0)) - 1.0 + ao, 0.0, 1.0);
   W = vec3(0);
   vec3 wb = envBRDF(F0, m.rough, nv) * specOcc;
-  if (lobe == 1) W = wb; else col += env(R, m.rough) * wb;
-  if (m.cc > 0.0){ float fc = (0.04 + 0.96 * pow(1.0 - nv, 5.0)) * m.cc * specOcc; if (lobe == 2) W = vec3(fc); else col += env(R, m.ccr) * fc; }
+  if (lobe == 1) W = envBRDF(F0, m.rough, nv); else col += env(R, m.rough) * wb;
+  if (m.cc > 0.0){ float fc = (0.04 + 0.96 * pow(1.0 - nv, 5.0)) * m.cc; if (lobe == 2) W = vec3(fc); else col += env(R, m.ccr) * fc * specOcc; } // no specOcc in W: the traced ray sees the occluders itself
   col += m.sheen * m.alb * pow(1.0 - nv, 3.0) * uFill * ao;
   col += m.emis;
   return col;
@@ -852,9 +853,14 @@ void main(){
   Mat m = Mat(vec3(0.5), 0.5, 0.0, 0.0, 0.1, 0.0, vec3(0));
   bool hit = false, done = false, skipping = false;
   vec3 thr = vec3(1); int nTrans = 0; // path throughput through smoked acrylic walls
-  // second bounce: on glossy keycaps / case / mug / switch the same stage machine runs again along the reflected ray
+  // second bounce (REFL, desktop upgrade compiled in the background): on glossy keycaps / case / mug / switch the same
+  // stage machine runs again along the reflected ray
   int bounce = 0; float rRough = 0.0, tP = 1e4; bool hitP = false; vec3 ro0 = ro, rd0 = rd;
+#ifdef REFL
   for (int it = ZERO; it < 400; it++){
+#else
+  for (int it = ZERO; it < 340; it++){
+#endif
     if (stage == S_MARCH) q = ro + rd * t;
     else if (stage == S_NORMAL) q = p + tet(sub) * ne;
     else if (stage == S_SHADOW) q = po + L * ts;
@@ -916,6 +922,9 @@ void main(){
       }
     } else { // AO: stochastic, 2 of 5 taps per sample; the accumulation averages it out
       occ += (aoH - d) * aoW;
+#ifndef REFL
+      if (++sub == 2){ done = true; break; }
+#else
       if (++sub == 2 - bounce){ // the reflected hit gets one AO tap
         if (bounce == 0){ hitP = true; tP = t; }
         // trace the sharper specular lobe of glossy parts; rough lobes only while accumulating (GGX-sampled, averaged)
@@ -941,9 +950,17 @@ void main(){
         stage = S_MARCH; hit = false; li = -1; occ = 0.0; skipping = false; bounce = 1;
         continue;
       }
+#endif
       float i = aoTap(sub); aoH = 0.5 + 4.2 * i; aoW = pow(0.72, i) * 2.5;
     }
   }
+#ifndef REFL
+  if (hit && stage == S_MARCH) hit = false;
+  if (hit && stage == S_NORMAL && !done) col = vec3(0); // ran out of iterations (rare)
+  else if (hit){ vec3 W; col += thr * ambientAndEnv(m, n, rd, clamp(1.0 - 0.05 * occ, 0.0, 1.0), 0, W); }
+  if (!hit) col += thr * env(rd, 0.0);
+  hitP = hit; tP = t;
+#else
   if (!done){
     if (hit && stage != S_MARCH){ // ran out of iterations while shading (rare)
       if (bounce == 1 || stage != S_NORMAL) col += thr * env(rd, rRough) * 0.3; // dim fill instead of a second shading call site
@@ -951,6 +968,7 @@ void main(){
     } else col += thr * env(rd, rRough); // escaped (rRough is 0 for the primary ray)
     if (bounce == 0){ hitP = hit && stage != S_MARCH; tP = t; }
   }
+#endif
   ro = ro0; rd = rd0; hit = hitP; t = tP;
   // sunbeams: dusty air lit by the blind stripes (Henyey-Greenstein g = 0.55), 4 jittered samples along the ray
   if (uBlinds > 0.01 && max(uSunCol.r, max(uSunCol.g, uSunCol.b)) > 0.001){
@@ -1110,15 +1128,15 @@ gl.getExtension('OES_texture_float_linear');
 // Shader programs compile in the background where KHR_parallel_shader_compile exists (Windows/ANGLE needs
 // seconds for the scene shader on a cold cache); the page stays responsive and shows a loading state meanwhile.
 const parallel = gl.getExtension('KHR_parallel_shader_compile');
-function program(fsId) {
+function program(fsId, defs = '') {
   const mk = (type, src) => { const sh = gl.createShader(type); gl.shaderSource(sh, src.trim()); gl.compileShader(sh); return sh; };
   const p = gl.createProgram();
-  const vs = mk(gl.VERTEX_SHADER, document.getElementById('vs').textContent), fs = mk(gl.FRAGMENT_SHADER, document.getElementById(fsId).textContent);
+  const vs = mk(gl.VERTEX_SHADER, document.getElementById('vs').textContent), fs = mk(gl.FRAGMENT_SHADER, document.getElementById(fsId).textContent.trim().replace('\n', '\n' + defs));
   gl.attachShader(p, vs); gl.attachShader(p, fs); gl.linkProgram(p);
   const finish = () => {
     if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
       const log = gl.getShaderInfoLog(fs) || gl.getProgramInfoLog(p); console.error(log);
-      fail('Shader derlenemedi.<pre style="text-align:left;font-size:11px;white-space:pre-wrap">' + log + '</pre>'); throw new Error(log);
+      if (!S) fail('Shader derlenemedi.<pre style="text-align:left;font-size:11px;white-space:pre-wrap">' + log + '</pre>'); throw new Error(log);
     }
     const u = {}; const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
     for (let i = 0; i < n; i++) { const name = gl.getActiveUniform(p, i).name.replace(/\[0\]$/, ''); u[name] = gl.getUniformLocation(p, name); }
@@ -1127,8 +1145,11 @@ function program(fsId) {
   if (!parallel) return Promise.resolve().then(finish);
   return new Promise(res => { const poll = () => gl.getProgramParameter(p, parallel.COMPLETION_STATUS_KHR) ? res(finish()) : setTimeout(poll, 50); poll(); });
 }
-let S = null, P = null;
+let S = null, SR = null, P = null; // scene, scene with traced reflections (still frames only), post
 const progs = Promise.all([program('fs-scene'), program('fs-post')]).then(([a, b]) => { S = a; P = b; });
+// traced reflections need a slower compile and more GPU time: show the base scene first, use them on still frames once ready (desktop)
+const REFL = matchMedia('(pointer: fine)').matches && !/[?&]norefl/.test(location.search);
+if (REFL) progs.then(() => program('fs-scene', '#define REFL\n')).then(r => { SR = r; dirty = true; window.__refl = true; }, () => {}); // on failure the base scene stays
 
 gl.bindVertexArray(gl.createVertexArray());
 
@@ -1631,7 +1652,7 @@ function renderScene(s) {
     box(usb.slice(10), 2.5)].flat();
   const CAB = [...trrs, ...usb], cabBoxes = CAB_RUNS.flatMap(([a, b]) => box(CAB.slice(a, b + 1), 2.2)).concat(box([cs, add(cs, mul(ax, CL))], CR + 2));
 
-  gl.useProgram(S.p); const u = S.u;
+  const sc = !moving && SR || S; gl.useProgram(sc.p); const u = sc.u;
   const src = tgt[cur], dst = tgt[1 - cur];
   gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fb); gl.viewport(0, 0, w, h);
   gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, src.tex);
@@ -1701,15 +1722,16 @@ async function loadVolume(id, unit, fmt, ch, meta) {
 // footprint of the case seen from below (any column with tray/plate inside) -> 2D signed distance in mm
 // (two-pass 3-4 chamfer transform, ~4 % error), texture unit 5; the tenting wedge is extruded from it
 function footprint(d, meta) {
-  const [nx, ny, nz] = meta.size, N = nx * ny, inside = new Uint8Array(N);
-  for (let z = 0; z < nz; z++) for (let i = 0; i < N; i++) { const k = (z * N + i) * 2; if (d[k] < 128 || d[k + 1] < 128) inside[i] = 1; }
+  const [nx, ny, nz] = meta.size, N = nx * ny, inside = new Uint8Array(N), near = new Uint8Array(N).fill(255); // near: smallest stored distance in the column
+  for (let z = 0; z < nz; z++) for (let i = 0; i < N; i++) { const k = (z * N + i) * 2; const v = Math.min(d[k], d[k + 1]); if (v < near[i]) near[i] = v; }
+  for (let i = 0; i < N; i++) inside[i] = near[i] < 128 ? 1 : 0;
   const edt = inv => { // chamfer distance (cells) to the nearest cell with inside === 1 - inv
-    const D = new Float32Array(N).fill(1e9); for (let i = 0; i < N; i++) if (inside[i] !== inv) D[i] = 0;
+    const D = new Float32Array(N).fill(1e9); for (let i = 0; i < N; i++) if (inside[i] !== inv) D[i] = inv ? -Math.max(0, near[i] / 127.5 - 1) * meta.band / meta.cell : 0; // sub-cell edge, else the wedge walls show 0.5 mm steps
     const pass = (y0, y1, dy, x0, x1, dx) => { for (let y = y0; y !== y1; y += dy) for (let x = x0; x !== x1; x += dx) { const i = y * nx + x; let v = D[i];
       if (x - dx >= 0 && x - dx < nx) v = Math.min(v, D[i - dx] + 1); if (y - dy >= 0 && y - dy < ny) { v = Math.min(v, D[i - dy * nx] + 1); if (x - 1 >= 0) v = Math.min(v, D[i - dy * nx - 1] + 1.4142); if (x + 1 < nx) v = Math.min(v, D[i - dy * nx + 1] + 1.4142); } D[i] = v; } };
     pass(0, ny, 1, 0, nx, 1); pass(ny - 1, -1, -1, nx - 1, -1, -1); return D; };
   const out = edt(0), inn = edt(1), sd = new Float32Array(N); // out: cells to the nearest inside cell, inn: to the nearest outside one
-  for (let i = 0; i < N; i++) sd[i] = (inside[i] ? -(inn[i] - 0.5) : out[i] - 0.5) * meta.cell;
+  for (let i = 0; i < N; i++) sd[i] = (inside[i] ? -inn[i] : out[i] - 0.5) * meta.cell;
   const tex = gl.createTexture(); gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, tex);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.R16F, nx, ny, 0, gl.RED, gl.FLOAT, sd);
   for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
