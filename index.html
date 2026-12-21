@@ -691,7 +691,7 @@ Mat material(vec3 p, inout vec3 n, float t, out float legendMask){
     float speck = step(0.93, h21(floor(vec2(atan(mp.y, mp.x) * 120.0, mp.z * 2.2))));
     bool insideCup = length(mp.xy) < 37.6 && mp.z > 8.0;
     m.alb = insideCup ? srgb(vec3(60, 50, 44) / 255.0) : mix(srgb(vec3(215, 207, 195) / 255.0), srgb(vec3(107, 98, 87) / 255.0), speck * 0.7);
-    m.rough = insideCup ? 0.12 : 0.55;
+    m.rough = insideCup ? 0.12 : 0.5; m.cc = insideCup ? 0.0 : 0.6; m.ccr = 0.05; // glazed stoneware
   } else if (gMat == M_COFFEE){
     m.alb = srgb(vec3(20, 10, 6) / 255.0); m.rough = 0.04; m.cc = 0.0;
   } else if (gMat == M_NOTE){
@@ -803,7 +803,9 @@ bool nextLight(inout int li, vec3 p, vec3 n, out vec3 L, out vec3 E, out float t
   }
   return false;
 }
-vec3 ambientAndEnv(Mat m, vec3 n, vec3 rd, float ao){
+// lobe: the specular lobe whose environment term is traced as a real reflection ray instead (0 none, 1 base, 2 clear coat);
+// its weight goes to W and the reflected radiance is added by the second bounce in main()
+vec3 ambientAndEnv(Mat m, vec3 n, vec3 rd, float ao, int lobe, out vec3 W){
   vec3 col = vec3(0);
   float nv = max(dot(n, -rd), 1e-3);
   vec3 F0 = mix(vec3(0.04), m.alb, m.metal);
@@ -813,8 +815,10 @@ vec3 ambientAndEnv(Mat m, vec3 n, vec3 rd, float ao){
   col += (1.0 - Fr) * (1.0 - m.metal) * m.alb * amb;
   vec3 R = reflect(rd, n);
   float specOcc = clamp(pow(nv + ao, exp2(-16.0 * m.rough - 1.0)) - 1.0 + ao, 0.0, 1.0);
-  col += env(R, m.rough) * envBRDF(F0, m.rough, nv) * specOcc;
-  if (m.cc > 0.0){ float fc = 0.04 + 0.96 * pow(1.0 - nv, 5.0); col += env(R, m.ccr) * m.cc * fc * specOcc; }
+  W = vec3(0);
+  vec3 wb = envBRDF(F0, m.rough, nv) * specOcc;
+  if (lobe == 1) W = wb; else col += env(R, m.rough) * wb;
+  if (m.cc > 0.0){ float fc = (0.04 + 0.96 * pow(1.0 - nv, 5.0)) * m.cc * specOcc; if (lobe == 2) W = vec3(fc); else col += env(R, m.ccr) * fc; }
   col += m.sheen * m.alb * pow(1.0 - nv, 3.0) * uFill * ao;
   col += m.emis;
   return col;
@@ -848,7 +852,9 @@ void main(){
   Mat m = Mat(vec3(0.5), 0.5, 0.0, 0.0, 0.1, 0.0, vec3(0));
   bool hit = false, done = false, skipping = false;
   vec3 thr = vec3(1); int nTrans = 0; // path throughput through smoked acrylic walls
-  for (int it = ZERO; it < 340; it++){
+  // second bounce: on glossy keycaps / case / mug / switch the same stage machine runs again along the reflected ray
+  int bounce = 0; float rRough = 0.0, tP = 1e4; bool hitP = false; vec3 ro0 = ro, rd0 = rd;
+  for (int it = ZERO; it < 400; it++){
     if (stage == S_MARCH) q = ro + rd * t;
     else if (stage == S_NORMAL) q = p + tet(sub) * ne;
     else if (stage == S_SHADOW) q = po + L * ts;
@@ -903,21 +909,49 @@ void main(){
       }
     } else if (stage == S_SHADOW){
       res = min(res, k * d / ts); ts += clamp(d, 0.5, 90.0);
-      if (res < 0.003 || ts > tmax || ++sub >= 48){
+      if (res < 0.003 || ts > tmax || ++sub >= (bounce == 0 ? 48 : 20)){
         res = clamp(res, 0.0, 1.0); col += thr * direct(m, n, -rd, L, E * res * res * (3.0 - 2.0 * res));
         if (nextLight(li, p, n, L, E, tmax, k)){ sub = 0; res = 1.0; ts = 0.6; }
         else { stage = S_AO; sub = 0; float i = aoTap(0); aoH = 0.5 + 4.2 * i; aoW = pow(0.72, i) * 2.5; }
       }
     } else { // AO: stochastic, 2 of 5 taps per sample; the accumulation averages it out
       occ += (aoH - d) * aoW;
-      if (++sub == 2){ done = true; break; }
+      if (++sub == 2 - bounce){ // the reflected hit gets one AO tap
+        if (bounce == 0){ hitP = true; tP = t; }
+        // trace the sharper specular lobe of glossy parts; rough lobes only while accumulating (GGX-sampled, averaged)
+        int lobe = 0; float rr = 1.0;
+        if (bounce == 0 && (hMat == M_CASE || hMat == M_CAP || hMat == M_MUG || hMat == M_SWITCH)){
+          if (m.cc > 0.15 && m.ccr < m.rough){ lobe = 2; rr = m.ccr; } else { lobe = 1; rr = m.rough; }
+          if (rr > (uStill > 0.5 ? 0.7 : 0.3)) lobe = 0;
+        }
+        // rough lobes are traced on every 2nd accumulated frame with weight 2 (unbiased, same frames for all pixels so
+        // GPU threads don't diverge); on the other frames that lobe adds nothing
+        float pr = rr < 0.2 || uStill < 0.5 ? 1.0 : 0.5;
+        vec3 W; col += thr * ambientAndEnv(m, n, rd, clamp(1.0 - 0.05 * occ, 0.0, 1.0), lobe, W);
+        if (lobe == 0 || (pr < 1.0 && (uFrame & 1) == 1)){ done = true; break; }
+        vec3 h = n;
+        if (uStill > 0.5){ // GGX half-vector sample (alpha = rough^2)
+          float a2 = rr * rr * rr * rr, u1 = rnd(), ph = 6.2831853 * rnd();
+          float ct = sqrt((1.0 - u1) / (1.0 + (a2 - 1.0) * u1)), st = sqrt(1.0 - ct * ct);
+          vec3 t1 = normalize(cross(abs(n.z) < 0.9 ? vec3(0, 0, 1) : vec3(1, 0, 0), n)), t2 = cross(n, t1);
+          h = normalize(t1 * st * cos(ph) + t2 * st * sin(ph) + n * ct);
+        }
+        vec3 R = reflect(rd, h); if (dot(R, n) < 0.02) R = reflect(rd, n);
+        thr *= W / pr; rRough = rr; ro = p + n * max(0.1, ne); rd = R; t = 0.0; w = 1.0; prevD = 0.0; stepL = 0.0;
+        stage = S_MARCH; hit = false; li = -1; occ = 0.0; skipping = false; bounce = 1;
+        continue;
+      }
       float i = aoTap(sub); aoH = 0.5 + 4.2 * i; aoW = pow(0.72, i) * 2.5;
     }
   }
-  if (hit && stage == S_MARCH) hit = false;
-  if (hit && stage == S_NORMAL && !done) col = vec3(0); // ran out of iterations (rare)
-  else if (hit) col += thr * ambientAndEnv(m, n, rd, clamp(1.0 - 0.05 * occ, 0.0, 1.0));
-  if (!hit) col = thr * env(rd, 0.0);
+  if (!done){
+    if (hit && stage != S_MARCH){ // ran out of iterations while shading (rare)
+      if (bounce == 1 || stage != S_NORMAL) col += thr * env(rd, rRough) * 0.3; // dim fill instead of a second shading call site
+      else col = vec3(0);
+    } else col += thr * env(rd, rRough); // escaped (rRough is 0 for the primary ray)
+    if (bounce == 0){ hitP = hit && stage != S_MARCH; tP = t; }
+  }
+  ro = ro0; rd = rd0; hit = hitP; t = tP;
   // sunbeams: dusty air lit by the blind stripes (Henyey-Greenstein g = 0.55), 4 jittered samples along the ray
   if (uBlinds > 0.01 && max(uSunCol.r, max(uSunCol.g, uSunCol.b)) > 0.001){
     float tEnd = min(hit ? t : 3000.0, 3000.0), mu = dot(rd, uSunDir), g = 0.55;
@@ -1223,6 +1257,7 @@ const PRESETS = {
   split: presetFrom([0, -590, 740], [0, 10, 0], 45, 7.1),
   top: presetFrom([0, -85, 860], [0, 0, 0], 45, 8),
   cable: presetFrom([-300, -90, 130], [-150, 110, 8], 70, 4), // dev view (cable/coil), only via #cam=cable
+  mug: presetFrom([470, -110, 120], [300, 160, 40], 60, 4), // dev view (mug + right half reflections), only via #cam=mug
 };
 let flight = null, lastPreset = 'hero', userTouch = 0;
 // camera for the exploded switch: low three-quarter view of the key, looking at the middle of the stack
