@@ -1421,7 +1421,7 @@ function viewTarget() {
   if (document.body.classList.contains('zen')) return [0, 0, 1];
   if (innerWidth > 960) return [-168, 0, 1];
   const sheet = Math.min(innerHeight * 0.44, document.querySelector('.panel').offsetHeight) + 8, top = 100;
-  return [0, innerHeight / 2 - (top + innerHeight - sheet) / 2, Math.min(1, innerWidth / innerHeight / 1.2)];
+  return [0, innerHeight / 2 - (top + innerHeight - sheet) / 2, Math.min(1, innerWidth / innerHeight / 1.5)];
 }
 let [offX, offY, fitK] = viewTarget();
 function step(now) {
