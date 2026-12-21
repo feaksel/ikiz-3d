@@ -895,7 +895,7 @@ void main(){
     }
   }
   if (hit && stage == S_MARCH) hit = false;
-  if (hit && stage == S_NORMAL) col = vec3(0); // ran out of iterations (rare)
+  if (hit && stage == S_NORMAL && !done) col = vec3(0); // ran out of iterations (rare)
   else if (hit) col += thr * ambientAndEnv(m, n, rd, uStill > 0.5 ? clamp(1.0 - 0.05 * occ, 0.0, 1.0) : 0.9);
   if (!hit) col = thr * env(rd, 0.0);
   // sunbeams: dusty air lit by the blind stripes (Henyey-Greenstein g = 0.55), 4 jittered samples along the ray
@@ -909,7 +909,7 @@ void main(){
     }
     col += uSunCol * ph * acc / 4.0 * tEnd * 2.2e-5 * uBlinds;
   }
-  done = done;
+
   col = clamp(col, 0.0, uStill > 0.5 ? 14.0 : 40.0); // clamp fireflies from tiny bright highlights
   if (any(isnan(col)) || any(isinf(col))) col = vec3(0);
   vec3 prev = texelFetch(uPrev, ivec2(gl_FragCoord.xy), 0).rgb;
